@@ -112,19 +112,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def run(command, timeout=60):
+def run(command, timeout=60, **env):
     """Return (exit code, output), or None if the command could not run."""
     try:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, stdin=subprocess.DEVNULL, **NO_WINDOW)
+                              timeout=timeout, stdin=subprocess.DEVNULL,
+                              env=dict(os.environ, **env), **NO_WINDOW)
         return done.returncode, done.stdout + done.stderr
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def powershell_json(script):
+def powershell_json(script, **env):
     result = run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                  script + " | ConvertTo-Json -Compress -Depth 4"])
+                  script + " | ConvertTo-Json -Compress -Depth 4"], **env)
     if not result or result[0] != 0:
         return None
     try:
@@ -407,10 +408,31 @@ def hash_files(*patterns):
     return found
 
 
+SHORTCUTS = {}  # {(path, sha256): what the shortcut runs}
+SHORTCUT_SCRIPT = (
+    "$shell = New-Object -ComObject WScript.Shell; $env:PCG_LINKS -split '[|]' | ForEach-Object {"
+    " $l = $shell.CreateShortcut($_); [pscustomobject]@{ p = $_; t = $l.TargetPath;"
+    " a = $l.Arguments; w = $l.WorkingDirectory } }")
+
+
+def describe_shortcuts(files):
+    """Replace a shortcut's hash by what it runs: Windows rewrites its other details itself."""
+    links = {path: digest for path, digest in files.items() if path.lower().endswith(".lnk")}
+    new = [path for path, digest in links.items() if (path, digest) not in SHORTCUTS]
+    if new:
+        # "|" cannot occur in a Windows file name, so it is a safe separator.
+        for row in powershell_json(SHORTCUT_SCRIPT, PCG_LINKS="|".join(new)) or []:
+            if row["p"] in links and row["t"]:  # unreadable shortcuts keep their hash
+                SHORTCUTS[row["p"], links[row["p"]]] = (
+                    f"runs {row['t']} {row['a'] or ''}".strip() + f" (in {row['w'] or 'default folder'})")
+    return {path: SHORTCUTS.get((path, digest), digest) for path, digest in files.items()}
+
+
 def startup_files():
     if WINDOWS:
         tail = r"Microsoft\Windows\Start Menu\Programs\Startup\*"
-        return hash_files(*(Path(os.environ[v]) / tail for v in ("APPDATA", "ProgramData") if v in os.environ))
+        return describe_shortcuts(hash_files(
+            *(Path(os.environ[v]) / tail for v in ("APPDATA", "ProgramData") if v in os.environ)))
     if MACOS:
         return hash_files(HOME / "Library/LaunchAgents/*", "/Library/LaunchAgents/*",
                           "/Library/LaunchDaemons/*", HOME / ".zshrc", HOME / ".zprofile", HOME / ".bash_profile")
@@ -448,13 +470,29 @@ def registry_run_keys():
     return found
 
 
+TASK_SCRIPT = (
+    "Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ n = $_.TaskPath + $_.TaskName;"
+    " a = @($_.Actions | ForEach-Object { if ($_.ClassId) { 'Windows component ' + $_.ClassId }"
+    " else { ($_.Execute + ' ' + $_.Arguments).Trim() } }) -join '; ' } }")
+GUID = re.compile(r"\{?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}?", re.I)
+
+
 def scheduled_tasks():
+    """Tasks whose names differ only by a random id share one entry listing all their actions."""
     if not WINDOWS:
         return None
-    rows = powershell_json(
-        "Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ n = $_.TaskPath + $_.TaskName;"
-        " a = (($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) -join '; ') } }")
-    return None if rows is None else {row["n"]: row["a"] or "" for row in rows}
+    rows = powershell_json(TASK_SCRIPT)
+    if rows is None:
+        return None
+    found = {}
+    for row in rows:
+        found.setdefault(GUID.sub("{random id}", row["n"]), set()).add(row["a"] or "unknown action")
+    return {name: sorted(actions) for name, actions in found.items()}
+
+
+def without_version(path):
+    """Hide the version in Microsoft Store app paths. Only Windows itself can write to that folder."""
+    return re.sub(r'^("?[a-z]:\\Program Files\\WindowsApps\\[^\\_]+)_[\d.]+_', r"\1_*_", path, flags=re.I)
 
 
 def services():
@@ -464,7 +502,7 @@ def services():
     for service in psutil.win_service_iter():
         try:
             # Per-user services get a random suffix at each sign-in (Name_1a2b3c).
-            found[re.sub(r"_[0-9a-f]{4,8}$", "", service.name())] = service.binpath()
+            found[re.sub(r"_[0-9a-f]{4,8}$", "", service.name())] = without_version(service.binpath())
         except (psutil.Error, OSError):
             pass
     return found
@@ -475,9 +513,25 @@ def network_settings():
     return hash_files(hosts, HOME / ".ssh/authorized_keys")
 
 
+# Windows opens and closes this one by itself to share updates (Delivery Optimization).
+ROUTINE_PORTS = {"svchost.exe (DoSvc) on port 7680"}
+
+
+def service_names():
+    """Return {pid: "Service1, Service2"}, because svchost.exe alone says nothing."""
+    names = {}
+    for service in psutil.win_service_iter() if WINDOWS else ():
+        try:
+            if pid := service.pid():
+                names.setdefault(pid, []).append(re.sub(r"_[0-9a-f]{4,8}$", "", service.name()))
+        except (psutil.Error, OSError):
+            pass
+    return {pid: ", ".join(sorted(found)) for pid, found in names.items()}
+
+
 def open_ports():
     """Programs that accept connections from other computers."""
-    names, found = {}, {}
+    names, found, hosted = {}, {}, service_names()
 
     def add(pid, connection):
         if connection.status != psutil.CONN_LISTEN or connection.laddr.ip.startswith(("127.", "::1")):
@@ -487,6 +541,8 @@ def open_ports():
                 names[pid] = psutil.Process(pid).name() if pid else "unknown program"
             except psutil.Error:
                 names[pid] = "unknown program"
+            if names[pid].lower() == "svchost.exe" and pid in hosted:
+                names[pid] += f" ({hosted[pid]})"
         port = connection.laddr.port
         # High ports are often picked at random, so treat them as one entry.
         found[f"{names[pid]} on port {port if port < 32768 else '32768+ (dynamic)'}"] = ""
@@ -501,7 +557,7 @@ def open_ports():
                     add(process.pid, connection)
             except psutil.Error:
                 pass
-    return found
+    return {item: value for item, value in found.items() if item not in ROUTINE_PORTS}
 
 
 COLLECTORS = {
@@ -515,6 +571,42 @@ def snapshot():
     return {kind: items for kind, collect in COLLECTORS.items() if (items := collect()) is not None}
 
 
+BASELINE_FORMAT = 2
+REFORMATTED = ("scheduled task", "Windows service", "open port")  # recorded differently since format 1
+
+
+def save_baseline(items):
+    save_json("baseline.json", {"format": BASELINE_FORMAT, "items": items})
+
+
+def load_baseline(alert):
+    saved = load_json("baseline.json", None)
+    if saved is None or "format" in saved:
+        return saved and saved["items"]
+    items = {kind: found for kind, found in saved.items() if kind not in REFORMATTED}
+    if WINDOWS:
+        alert("MEDIUM", "system", "PC Guard was updated, so it is learning scheduled tasks, services and open "
+              "ports again. Changes to them since the last baseline are not reported")
+        # Shortcuts used to be stored as a hash; take what they run now.
+        for path, value in startup_files().items():
+            if path in items.get("start-up file", {}) and value.startswith("runs "):
+                alert("INFO", "system", f"Start-up shortcut recorded: {path} {value}")
+                items["start-up file"][path] = value
+    else:
+        items["open port"] = saved.get("open port", {})
+    return items
+
+
+def is_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def show(value):
+    text = "; ".join(value) if isinstance(value, list) else value
+    text = "different contents" if is_hash(text) else text
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
 def compare_system(baseline, alert):
     """Alert on additions and changes. Returns True if the baseline learned a new category."""
     learned = False
@@ -525,9 +617,18 @@ def compare_system(baseline, alert):
         severity = "MEDIUM" if kind == "open port" else "HIGH"
         for item, value in items.items():
             if item not in baseline[kind]:
-                alert(severity, "system", f"New {kind}: {item}" + (f" -> {value}" if value and "file" not in kind and "setting" not in kind else ""))
-            elif baseline[kind][item] != value:
-                alert(severity, "system", f"Changed {kind}: {item}", before=baseline[kind][item], after=value)
+                extra = f" -> {show(value)}" if value and not is_hash(value) else ""
+                alert(severity, "system", f"New {kind}: {item}{extra}", after=value)
+                continue
+            before = baseline[kind][item]
+            if isinstance(value, list):  # only actions never seen before matter
+                changed = [action for action in value if action not in before]
+            else:
+                changed = value if value != before else None
+            if changed:
+                was = "" if is_hash(before) and is_hash(value) else f" (was: {show(before)})"
+                alert(severity, "system", f"Changed {kind}: {item} -> {show(changed)}{was}",
+                      before=before, after=value)
     return learned
 
 
@@ -676,7 +777,7 @@ def protection_status(alert):
 
 def cmd_baseline(_args):
     items = snapshot()
-    save_json("baseline.json", items)
+    save_baseline(items)
     print("Saved the current state as normal:")
     for kind, found in items.items():
         print(f"  {len(found):5} x {kind}")
@@ -689,7 +790,7 @@ def cmd_check(_args):
     protection_status(alert)
     print("Checking running programs...")
     ProcessWatch(scanner, alert).poll()
-    baseline = load_json("baseline.json", None)
+    baseline = load_baseline(alert)
     if baseline is None:
         print("No baseline yet, so changes cannot be checked. Create one with: python pcguard.py baseline")
     else:
@@ -720,11 +821,11 @@ def cmd_scan(args):
 
 def cmd_monitor(args):
     alert, scanner = Alerts(notify=not args.quiet), Scanner()
-    baseline = load_json("baseline.json", None)
+    baseline = load_baseline(alert)
     if baseline is None:
         print("First run: learning what is normal on this computer.")
         baseline = snapshot()
-        save_json("baseline.json", baseline)
+    save_baseline(baseline)
     protection_status(alert)
     downloads = user_folders("Downloads", "Desktop")
     documents = user_folders("Documents", "Desktop", "Pictures")
@@ -734,7 +835,7 @@ def cmd_monitor(args):
         [NewFileWatch(downloads, scanner, alert, args.block).poll, FILES_EVERY, 0],
         [ransomware.poll, FILES_EVERY, 0],
         [lambda: brain.poll(ransomware.changed), AI_EVERY, 0],
-        [lambda: compare_system(baseline, alert) and save_json("baseline.json", baseline), SYSTEM_EVERY, 0],
+        [lambda: compare_system(baseline, alert) and save_baseline(baseline), SYSTEM_EVERY, 0],
     ]
     print(f"PC Guard is running ({'blocking confirmed malware' if args.block else 'alerts only'}). "
           f"File engine: {scanner.engine or 'none'}. Alerts: {DATA / 'alerts.jsonl'}. Ctrl+C stops it.", flush=True)

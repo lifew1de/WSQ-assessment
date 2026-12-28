@@ -151,7 +151,64 @@ class SystemChanges(Base):
         base = {"cron job": {"a": "1", "b": "1"}}
         with mock.patch.object(pg, "snapshot", return_value={"cron job": {"a": "1", "b": "2", "c": "1"}}):
             pg.compare_system(base, self.alert)
-        self.assertEqual(["Changed cron job: b", "New cron job: c -> 1"], [a[2] for a in self.alerts])
+        self.assertEqual(["Changed cron job: b -> 2 (was: 1)", "New cron job: c -> 1"], [a[2] for a in self.alerts])
+
+
+    def tasks(self, *rows):
+        with mock.patch.object(pg, "WINDOWS", True), mock.patch.object(pg, "powershell_json", return_value=[
+                {"n": name, "a": action} for name, action in rows]):
+            return {"scheduled task": pg.scheduled_tasks()}
+
+    def test_task_with_random_id(self):
+        name = r"\SoftLanding\S-1-5-21-1\Refresh-{5b2fa0f6-a9ef-4b83-98fb-b0d616c139%s}"
+        base = self.tasks((name % "b8", "Windows component X"), (name % "b9", "Windows component Y"))
+        for action, alerts in (("Windows component X", 0), ("evil.exe", 1)):
+            now = self.tasks((name % "c1", action))
+            with mock.patch.object(pg, "snapshot", return_value=now):
+                pg.compare_system(base, self.alert)
+            self.assertEqual(alerts, len(self.alerts))
+        self.assertIn("evil.exe", self.alerts[0][2])
+
+    def test_store_app_version(self):
+        path = '"C:\\Program Files\\WindowsApps\\App_%s_x64__abc\\a.exe" -x'
+        self.assertEqual(pg.without_version(path % "1.2.3.0"), pg.without_version(path % "1.3.0.0"))
+        for other in (r"C:\Users\me\WindowsApps\App_1.2_x64\a.exe", r"C:\Apps\App_1.2_x64\a.exe"):
+            self.assertEqual(other, pg.without_version(other))
+
+    def test_shortcut(self):
+        rows = [{"p": "a.LNK", "t": r"C:\P\a.exe", "a": "/q", "w": ""}]
+        with mock.patch.object(pg, "powershell_json", return_value=rows) as shell:
+            first = pg.describe_shortcuts({"a.LNK": "1" * 64, "b.exe": "2" * 64})
+            again = pg.describe_shortcuts({"a.LNK": "3" * 64, "b.exe": "2" * 64})
+            pg.describe_shortcuts({"a.LNK": "3" * 64})
+        self.assertEqual(first, again)  # same target, so not a change
+        self.assertEqual("2" * 64, first["b.exe"])
+        self.assertEqual(2, shell.call_count)
+        with mock.patch.object(pg, "powershell_json", return_value=None):
+            self.assertEqual({"c.lnk": "4" * 64}, pg.describe_shortcuts({"c.lnk": "4" * 64}))
+
+    def test_ports_name_the_service(self):
+        def listen(pid, port):
+            return mock.Mock(pid=pid, status=pg.psutil.CONN_LISTEN, laddr=mock.Mock(ip="0.0.0.0", port=port))
+        with mock.patch.object(pg, "service_names", return_value={5: "DoSvc", 6: "Other"}), \
+                mock.patch.object(pg.psutil, "Process") as process, \
+                mock.patch.object(pg.psutil, "net_connections", return_value=[listen(5, 7680), listen(6, 7680)]):
+            process.return_value.name.return_value = "svchost.exe"
+            self.assertEqual({"svchost.exe (Other) on port 7680": ""}, pg.open_ports())
+
+    def test_old_baseline(self):
+        old = {"start-up file": {"a.lnk": "1" * 64, "b.exe": "2" * 64}, "open port": {"x": ""}, "scheduled task": {}}
+        pg.save_json("baseline.json", old)
+        now = {"a.lnk": "runs a.exe", "b.exe": "3" * 64, "new.lnk": "runs evil.exe"}
+        with mock.patch.object(pg, "WINDOWS", True), mock.patch.object(pg, "startup_files", return_value=now):
+            items = pg.load_baseline(self.alert)
+        self.assertEqual({"start-up file": {"a.lnk": "runs a.exe", "b.exe": "2" * 64}}, items)
+        pg.save_baseline(items)
+        self.alerts.clear()
+        self.assertEqual(items, pg.load_baseline(self.alert))
+        with mock.patch.object(pg, "snapshot", return_value={"start-up file": now}):
+            pg.compare_system(items, self.alert)
+        self.assertEqual(2, len(self.alerts))  # b.exe changed, new.lnk added
 
 
 class AI(Base):

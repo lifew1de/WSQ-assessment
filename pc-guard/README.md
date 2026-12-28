@@ -64,6 +64,10 @@ one per line, in `.pcguard/bad_hashes.txt`.
 The monitor puts a decoy named `~pcguard-do-not-delete.docx` in Documents, Desktop and Pictures.
 Leave them there: changing one triggers a ransomware alert.
 
+Some routine Windows changes are ignored on purpose: a new random id in a scheduled task's name
+(if its action is already known), a new version of a Microsoft Store app's service, details of a
+start-up shortcut other than what it runs, and the Delivery Optimization port (7680).
+
 ## Limits
 
 - It checks every few seconds, so a program that starts and ends in between can be missed.
