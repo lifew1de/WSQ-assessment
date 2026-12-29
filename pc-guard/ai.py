@@ -106,6 +106,9 @@ class Learner:
         del self.samples[:-KEEP]
 
 
+GUID = r"\{?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}?"
+
+
 def entropy(text):
     counts = Counter(text)
     return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values()) if text else 0.0
@@ -125,7 +128,8 @@ class LaunchLearner(Learner):
 
     @staticmethod
     def sample(name, exe, command, parent, risky):
-        folder = re.sub(r"\d+", "#", os.path.dirname(exe).lower())  # version numbers change
+        folder = re.sub(GUID, "#", os.path.dirname(exe).lower())  # random ids and
+        folder = re.sub(r"\d+", "#", folder)                       # version numbers change
         name, parent = name.lower(), parent.lower()
         symbols = sum(not c.isalnum() and not c.isspace() for c in command) / max(len(command), 1)
         longest = max(map(len, re.findall(r"[A-Za-z0-9+=]{16,}", command)), default=0)
@@ -188,7 +192,8 @@ class Brain:
         state = load("ai_samples.json", {})
         self.launches, self.activity = LaunchLearner(state), ActivityLearner(state)
         self.flagged, self.strikes, self.saved_at = load("ai_flagged.json", []), [], time.monotonic()
-        self.launched, self.announced = 0, set()
+        self.launched, self.pending = 0, []
+        self.announced = {x.kind for x in (self.launches, self.activity) if x.ready()}
 
     def launch(self, name, exe, command, parent, risky, details):
         self.launched += 1
@@ -197,9 +202,31 @@ class Brain:
         sample = LaunchLearner.sample(name, exe, command, parent, risky)
         score, reason = self.launches.judge(sample)
         if score:
+            self.pending.append((score, reason, sample, name, details))
+
+    def report(self, assess=lambda exes: {}):
+        """Alert on unusual launches. assess gives {exe: (verdict, signer)} for the files involved."""
+        pending, self.pending = self.pending, []
+        if not pending:
+            return
+        files = assess(sorted({item[4]["exe"] for item in pending if item[4].get("exe")}))
+        for score, reason, sample, name, details in pending:
+            verdict, signer = files.get(details.get("exe"), ("unknown", ""))
+            details = {**details, "score": round(score, 1), "verdict": verdict, "signer": signer}
+            odd_command = sample[7] or sample[5] > math.log1p(40)  # internet address or encoded text
+            if verdict == "trusted":
+                self.launches.add(sample)
+                self.launches.accepted = (self.launches.accepted + [sample])[-1000:]
+                self.alert("INFO", "ai-learned", f"AI: learned a new program signed by {signer}: {name}", **details)
+                continue
             self.flag("launches", sample)
-            self.alert("HIGH" if score > 3 else "MEDIUM", "ai",
-                       f"AI: unusual program start: {name}: {reason}", score=round(score, 1), **details)
+            # A valid signature lowers the alarm, unless the command itself looks odd.
+            signed = verdict in ("signed", "tool") and not odd_command
+            severity = "HIGH" if score > 3 and not signed else "MEDIUM"
+            note = {"signed": f" [signed by {signer}]", "unsigned": " [NOT validly signed]",
+                    "tool": f" [signed by {signer}, but attackers also use this tool; it ran:"
+                            f" {details.get('command', '')[:200]}]"}.get(verdict, "")
+            self.alert(severity, "ai", f"AI: unusual program start: {name}: {reason}{note}", **details)
 
     def poll(self, changed):
         self.take_accepted()

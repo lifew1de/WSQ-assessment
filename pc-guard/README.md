@@ -51,7 +51,8 @@ something new.
 | `python pcguard.py check` | One-time health check |
 | `python pcguard.py scan PATH` | Scan a file or folder |
 | `python pcguard.py ai` | AI learning progress |
-| `python pcguard.py ai accept` | Mark **everything** the AI has flagged so far as normal. Review the alerts first |
+| `python pcguard.py ai review` | List what the AI flagged, and who signed each program |
+| `python pcguard.py ai accept` | Mark **everything** the AI has flagged so far as normal. Run `ai review` first |
 | `python pcguard.py ai reset` | Make the AI learn again from the start |
 | `python pcguard.py baseline` | Accept current start-up entries and ports as normal (then restart the monitor) |
 | `python pcguard.py quarantine` / `restore ID` | List or put back quarantined files |
@@ -63,6 +64,11 @@ one per line, in `.pcguard/bad_hashes.txt`.
 
 The monitor puts a decoy named `~pcguard-do-not-delete.docx` in Documents, Desktop and Pictures.
 Leave them there: changing one triggers a ransomware alert.
+
+On Windows, a new program is learned without an alert if it is validly signed by a well-known
+company and installed in Windows or Program Files (logged as INFO). Programs signed by others, or
+genuine tools that attackers also use, raise MEDIUM without a pop-up unless their command looks odd.
+Unsigned ones can raise HIGH. The fixed attack rules apply to every program, signed or not.
 
 Some routine Windows changes are ignored on purpose: a new random id in a scheduled task's name
 (if its action is already known), a new version of a Microsoft Store app's service, details of a

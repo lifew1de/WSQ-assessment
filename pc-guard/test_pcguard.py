@@ -237,19 +237,89 @@ class AI(Base):
         # A new program from a temporary folder, which no fixed rule calls HIGH.
         odd = ("updater.exe", r"C:\Temp\x\updater.exe", "updater.exe " + "aGVsbG8x" * 20, "winword.exe", True, {})
         brain.launch(*odd)
+        brain.report()
         self.assertEqual(["ai"], [a[1] for a in self.alerts])
         plain = ("newapp.exe", r"C:\Apps\newapp.exe", "newapp.exe --verbose", "explorer.exe", False, {})
         brain.launch(*plain)
+        brain.report()
         self.assertIn("newapp.exe", self.alerts[-1][2])
         # Once accepted, the same launch is normal.
         pg.cmd_ai(mock.Mock(action="accept"))
         brain.take_accepted()
         self.alerts.clear()
         brain.launch(*odd)
+        brain.report()
         self.assertEqual([], self.alerts)
         # Accepting it does not excuse the same program doing something else.
         brain.launch(odd[0], odd[1], "updater.exe https://x/ " + "QUJDRA==" * 90, "cmd.exe", True, {})
+        brain.report()
         self.assertEqual(1, len(self.alerts))
+
+    def test_signature_sets_severity(self):
+        rng = random.Random(1)
+        brain = ai.Brain(pg.load_json, pg.save_json, self.alert)
+        for sample in self.launches(rng, 600):
+            brain.launches.add(sample)
+        brain.launches.started -= ai.MIN_LAUNCH_AGE
+        brain.launches.train_if_due()
+        encoded = "QUJDRA" * 20
+        for name, tail, verdict, expected in [
+                ("vssvc.exe", "", "trusted", "INFO"), ("other.exe", "", "signed", "MEDIUM"),
+                ("rundll32.exe", "a.dll,Run", "tool", "MEDIUM"), ("mshta.exe", encoded, "tool", "HIGH"),
+                ("bad.exe", "", "unsigned", "HIGH"), ("gone.exe", "", "unknown", "HIGH")]:
+            exe = rf"C:\New\{name}"
+            launch = (name, exe, f"{exe} {tail}", "svchost.exe", False, {"exe": exe, "command": f"{exe} {tail}"})
+            self.alerts.clear()
+            brain.launch(*launch)
+            brain.report(lambda exes: {exe: (verdict, "Some Company")})
+            self.assertEqual([expected], self.severities(), name)
+            if verdict == "trusted":  # learned: quiet from now on
+                brain.launch(*launch)
+                self.assertEqual([], brain.pending)
+        self.assertEqual(5, len(brain.flagged))
+
+
+class Signatures(Base):
+    MS = "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+
+    def test_company(self):
+        self.assertEqual("Microsoft Corporation", pg.company(self.MS))
+        self.assertEqual("Brother Industries, Ltd.", pg.company('CN="Brother Industries, Ltd.", O="Brother Industries, Ltd.", C=JP'))
+        self.assertEqual("Evil", pg.company('CN="x, O=Microsoft Corporation, y", O=Evil, C=US'))
+        self.assertEqual("", pg.company(""))
+
+    def test_verdicts(self):
+        env = {"SystemRoot": r"C:\WINDOWS", "ProgramFiles": r"C:\Program Files"}
+        with mock.patch.dict(os.environ, env):
+            for exe, status, subject, expected in [
+                    (r"C:\Windows\System32\VSSVC.exe", "Valid", self.MS, "trusted"),
+                    (r"C:\Program Files\WindowsApps\X\a.exe", "Valid", self.MS, "trusted"),
+                    (r"C:\Windows\System32\rundll32.exe", "Valid", self.MS, "tool"),
+                    (r"C:\Windows\Temp\X\DismHost.exe", "Valid", self.MS, "signed"),
+                    (r"C:\Users\me\a.exe", "Valid", self.MS, "signed"),
+                    (r"C:\Program Files Fake\a.exe", "Valid", self.MS, "signed"),
+                    (r"C:\Windows\System32\a.exe", "Valid", "CN=x, O=Evil", "signed"),
+                    (r"C:\Windows\System32\a.exe", "HashMismatch", self.MS, "unsigned"),
+                    (r"C:\Windows\System32\a.exe", "NotSigned", "", "unsigned")]:
+                self.assertEqual(expected, pg.judge_signature(exe, status, subject)[0], exe)
+
+    def test_review_then_accept(self):
+        alert = pg.Alerts(notify=False)
+        exe = self.dir / "a.exe"
+        exe.write_bytes(b"MZ")
+        alert("HIGH", "ai", "AI: old version alert", exe=str(exe), parent="svchost.exe", command="a.exe")
+        alert("MEDIUM", "ai", "AI: unusual computer activity: disk writing", score=2)
+        row = [{"p": str(exe), "s": "NotSigned", "c": ""}]
+        with mock.patch.object(pg, "WINDOWS", True), mock.patch.object(pg, "powershell_json", return_value=row), \
+                mock.patch("builtins.print") as out:
+            pg.review_ai()
+            text = "\n".join(str(c.args[0]) for c in out.call_args_list if c.args)
+            self.assertIn("CHECK  not validly signed", text)
+            self.assertIn("1 program(s) and 1 activity", text)
+            pg.cmd_ai(mock.Mock(action="accept"))
+            out.reset_mock()
+            pg.review_ai()
+            self.assertIn("0 program(s) and 0 activity", out.call_args_list[-1].args[0])
 
     def test_activity_needs_to_last(self):
         rng = random.Random(1)

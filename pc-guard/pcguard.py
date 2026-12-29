@@ -363,6 +363,8 @@ class ProcessWatch:
             except psutil.Error:
                 continue
         self.seen = current
+        if self.brain:
+            self.brain.report(assess_files)
 
     def inspect(self, process):
         def ask(method, default):
@@ -391,6 +393,72 @@ class ProcessWatch:
             self.alert(severity, "process", f"{name} (pid {process.pid}): {reasons}", **details)
         elif self.brain and not malware:  # never teach the AI something already known to be bad
             self.brain.launch(name, exe, command, parent_name, bool(exe) and is_risky_location(exe), details)
+
+
+# ---------------------------------------------------------------- signatures
+
+# Companies whose signed programs may be learned without an alert, when installed normally.
+TRUSTED_COMPANIES = {
+    "Adobe Inc.", "Adobe Systems Incorporated", "Anthropic, PBC", "Apple Inc.", "Brother Industries, Ltd.",
+    "Google LLC", "Intel Corporation", "Microsoft Corporation", "Mozilla Corporation", "NVIDIA Corporation"}
+# Genuine programs that run whatever they are told to, so a signature proves little.
+ATTACKER_TOOLS = SHELLS | {
+    "bash.exe", "bcdedit.exe", "bitsadmin.exe", "certutil.exe", "conhost.exe", "curl.exe", "forfiles.exe",
+    "installutil.exe", "msbuild.exe", "msiexec.exe", "net.exe", "net1.exe", "node.exe", "pcalua.exe",
+    "python.exe", "pythonw.exe", "reg.exe", "regasm.exe", "regsvcs.exe", "schtasks.exe", "ssh.exe",
+    "vssadmin.exe", "wbadmin.exe", "wmic.exe", "wsl.exe"}
+SIGNATURE_SCRIPT = (
+    "$env:PCG_FILES -split '[|]' | ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_;"
+    " [pscustomobject]@{ p = $_; s = [string]$s.Status; c = [string]$s.SignerCertificate.Subject } }")
+ASSESSED = {}  # {(exe, mtime, size): (verdict, signer)}
+
+
+def company(subject):
+    """The O= part of a certificate subject. Quoted parts are read whole, so they cannot fake one."""
+    for part in re.finditer(r'([\w.]+)=("(?:[^"]|"")*"|[^,]*)(?:, |$)', subject):
+        if part[1] == "O":
+            return part[2].strip('"').replace('""', '"')
+    return ""
+
+
+def is_protected_folder(exe):
+    """True where only administrators and Windows can normally put programs."""
+    exe = os.path.normpath(exe).lower().replace("/", "\\")
+    windows = os.environ.get("SystemRoot", r"C:\Windows").lower()
+    if exe.startswith((windows + "\\temp\\", windows + "\\tasks\\")):
+        return False
+    roots = [windows] + [os.environ[v].lower() for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+                         if v in os.environ]
+    return any(exe.startswith(root + "\\") for root in roots)
+
+
+def judge_signature(exe, status, subject):
+    signer = company(subject)
+    if status != "Valid" or not signer:
+        return "unsigned", ""
+    if re.split(r"[\\/]", exe)[-1].lower() in ATTACKER_TOOLS:
+        return "tool", signer
+    trusted = signer in TRUSTED_COMPANIES and is_protected_folder(exe)
+    return ("trusted" if trusted else "signed"), signer
+
+
+def assess_files(exes):
+    """Return {exe: (verdict, signer)}. Files that cannot be checked are left out."""
+    if not WINDOWS:
+        return {}
+    keys = {}
+    for exe in exes:
+        try:
+            info = os.stat(exe)
+            keys[exe] = (exe, info.st_mtime_ns, info.st_size)
+        except OSError:
+            pass
+    new = [exe for exe, key in keys.items() if key not in ASSESSED]
+    for start in range(0, len(new), 50):
+        for row in powershell_json(SIGNATURE_SCRIPT, PCG_FILES="|".join(new[start:start + 50])) or []:
+            if row["p"] in keys:
+                ASSESSED[keys[row["p"]]] = judge_signature(row["p"], row["s"], row["c"] or "")
+    return {exe: ASSESSED[key] for exe, key in keys.items() if key in ASSESSED}
 
 
 # ---------------------------------------------------------------- system settings
@@ -862,7 +930,54 @@ def ai_progress(brain):
     return "AI detection: " + "; ".join(parts)
 
 
+ADVICE = {
+    "trusted": "OK     signed by a well-known company and installed normally",
+    "signed": "LOOK   signed, but check that you know this company and folder",
+    "tool": "LOOK   genuine tool that attackers also use: check what it ran",
+    "unsigned": "CHECK  not validly signed",
+    "unknown": "CHECK  file is gone or its signature could not be read"}
+
+
+def review_ai():
+    """List what the AI flagged since the last accept, with who signed each program."""
+    since, launches, other = load_json("ai_reviewed.json", ""), {}, []
+    for name in ("alerts.old.jsonl", "alerts.jsonl"):
+        try:
+            lines = (DATA / name).read_text("utf-8").splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("kind") != "ai" or entry.get("severity") == "INFO" or entry["time"] <= since:
+                continue
+            if "command" in entry:
+                launches.setdefault((entry.get("exe", ""), entry.get("parent", "")), entry)
+            else:
+                other.append(entry)
+    files = assess_files(sorted({exe for exe, _ in launches if exe}))
+    order = list(ADVICE)
+    rows = [(files.get(exe, ("unknown", "")), exe, parent, entry) for (exe, parent), entry in launches.items()]
+    for (verdict, signer), exe, parent, entry in sorted(rows, key=lambda row: -order.index(row[0][0])):
+        lines = [ADVICE[verdict], f"  Program:    {exe or entry['message']}", f"  Signed by:  {signer or '-'}",
+                 f"  Started by: {parent or '-'}   first at {entry['time']}"]
+        if verdict != "trusted":
+            lines.append(f"  Command:    {entry['command'][:300]}")
+        for line in lines:
+            print("".join(c if c.isprintable() else "?" for c in line))
+        print()
+    for entry in other:
+        print(f"ACTIVITY  {entry['time']}  {entry['message']}")
+    print(f"{len(rows)} program(s) and {len(other)} activity alert(s) to review.")
+    if rows or other:
+        print("If you are happy with all of them: python pcguard.py ai accept")
+
+
 def cmd_ai(args):
+    if args.action == "review":
+        return review_ai()
     if args.action == "reset":
         for name in ("ai_samples.json", "ai_flagged.json", "ai_accepted.json"):
             (DATA / name).unlink(missing_ok=True)
@@ -871,6 +986,7 @@ def cmd_ai(args):
     flagged = load_json("ai_flagged.json", [])
     if args.action == "accept":
         save_json("ai_accepted.json", load_json("ai_accepted.json", []) + flagged)
+        save_json("ai_reviewed.json", time.strftime("%Y-%m-%d %H:%M:%S"))
         print(f"Marked {len(flagged)} flagged item(s) as normal. The monitor learns them within a minute, or at its next start.")
         return
     print(ai_progress(ai.Brain(load_json, save_json, None)))
@@ -910,8 +1026,8 @@ def main():
     scan.add_argument("--block", action="store_true", help=block_help)
     scan.set_defaults(run=cmd_scan)
     commands.add_parser("baseline", help="accept the current state as normal").set_defaults(run=cmd_baseline)
-    learn = commands.add_parser("ai", help="AI status; accept flagged behaviour as normal; or start over")
-    learn.add_argument("action", nargs="?", choices=["status", "accept", "reset"], default="status")
+    learn = commands.add_parser("ai", help="AI status; review or accept flagged behaviour; or start over")
+    learn.add_argument("action", nargs="?", choices=["status", "review", "accept", "reset"], default="status")
     learn.set_defaults(run=cmd_ai)
     commands.add_parser("quarantine", help="list quarantined files").set_defaults(run=cmd_quarantine)
     undo = commands.add_parser("restore", help="put a quarantined file back")
